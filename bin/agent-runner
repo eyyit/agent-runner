@@ -1,0 +1,1085 @@
+#!/usr/bin/env python3
+"""agent-runner: phone-friendly ncurses job queue & live output TUI.
+
+Watches <run-dir>/queue/*.json for SHA-256-pinned scripts queued by `agent-queue`,
+lets an operator inspect scripts, run jobs in parallel with Enter, watch live
+ANSI-colored output, and auto-pipe results back to `to-agent`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import curses
+import dataclasses
+import getpass
+import hashlib
+import json
+import locale
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.2.0"
+DEFAULT_CONFIG_PATH = Path("/etc/agent-runner.json")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def _load_config() -> dict[str, Any]:
+    cfg_path = Path(os.environ.get("AGENT_RUNNER_CONFIG", str(DEFAULT_CONFIG_PATH)))
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _default_owner(cfg: dict[str, Any]) -> str:
+    return os.environ.get("AGENT_USER") or str(cfg.get("agent_user") or "agent")
+
+
+def _default_run_dir(cfg: dict[str, Any], owner: str) -> Path:
+    env_dir = os.environ.get("AGENT_RUN_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if cfg.get("run_dir"):
+        return Path(str(cfg["run_dir"]))
+    try:
+        return Path(pwd.getpwnam(owner).pw_dir) / ".agent-run"
+    except KeyError:
+        return Path.home() / ".agent-run"
+
+
+_CFG = _load_config()
+DEFAULT_OWNER = _default_owner(_CFG)
+DEFAULT_RUN_DIR = _default_run_dir(_CFG, DEFAULT_OWNER)
+DEFAULT_TO_AGENT = Path(os.environ.get("AGENT_TO_BIN") or str(_CFG.get("to_agent_bin") or "/usr/local/bin/to-agent"))
+MAX_OUTPUT_LINES = 20000
+
+STATUS_WAIT = "WAIT"
+STATUS_RUN = "RUN"
+STATUS_PASS = "PASS"
+STATUS_FAIL = "FAIL"
+STATUS_SKIP = "SKIP"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_script_security(
+    script_path: Path,
+    expected_sha256: str,
+    run_dir: Path,
+    expected_owner: str | None = DEFAULT_OWNER,
+) -> tuple[bool, str]:
+    """Verify script path, ownership, permissions, and SHA-256 before running."""
+    run_dir_real = run_dir.resolve()
+    if script_path.is_symlink():
+        return False, f"Refused symlink: {script_path}"
+    if not script_path.exists():
+        return False, f"Script missing: {script_path}"
+    try:
+        script_real = script_path.resolve(strict=True)
+    except OSError as exc:
+        return False, f"Cannot resolve script: {exc}"
+    if not script_real.is_file():
+        return False, f"Not a regular file: {script_real}"
+    try:
+        script_real.relative_to(run_dir_real)
+    except ValueError:
+        return False, f"Script outside {run_dir_real}: {script_real}"
+
+    st = script_real.stat()
+    if st.st_mode & 0o002:
+        return False, f"Refused world-writable script (mode {oct(st.st_mode & 0o777)})"
+
+    if expected_owner:
+        try:
+            exp_uid = pwd.getpwnam(expected_owner).pw_uid
+            if st.st_uid != exp_uid:
+                return False, f"Owner mismatch: uid={st.st_uid}, expected {expected_owner} ({exp_uid})"
+        except KeyError:
+            return False, f"Expected owner user not found: {expected_owner}"
+
+    actual_sha = sha256_file(script_real)
+    if not expected_sha256 or actual_sha != expected_sha256:
+        return False, f"SHA-256 mismatch! expected={expected_sha256[:12]}.. actual={actual_sha[:12]}.."
+
+    return True, "OK"
+
+
+@dataclasses.dataclass
+class Job:
+    job_id: str
+    conv_id: str
+    label: str
+    script: Path
+    sha256: str
+    run_as: str
+    summary: str
+    queued_at: str
+    manifest_path: Path
+    status: str = STATUS_WAIT
+    rc: int | None = None
+    started_at: float | None = None
+    finished_at: float | None = None
+    to_agent_rc: int | None = None
+    error_note: str = ""
+    output: collections.deque[str] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=MAX_OUTPUT_LINES)
+    )
+    proc: subprocess.Popen[bytes] | None = None
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+
+    def elapsed_str(self) -> str:
+        if self.started_at is None:
+            return "00:00"
+        end = self.finished_at if self.finished_at is not None else time.monotonic()
+        secs = max(0, int(end - self.started_at))
+        mins, rem = divmod(secs, 60)
+        return f"{mins:02d}:{rem:02d}"
+
+    def append_output(self, line: str) -> None:
+        with self.lock:
+            self.output.append(line.rstrip("\r\n"))
+
+    def get_output_lines(self) -> list[str]:
+        with self.lock:
+            return list(self.output)
+
+    def read_script_preview(self) -> list[str]:
+        header = [
+            f"# Script: {self.script}",
+            f"# Conv:   {self.conv_id}  |  run_as: {self.run_as}  |  sha256: {self.sha256[:16]}..",
+            "",
+        ]
+        try:
+            text = self.script.read_text(encoding="utf-8", errors="replace")
+            return header + text.splitlines()
+        except OSError as exc:
+            return header + [f"<unable to read script: {exc}>"]
+
+
+class JobManager:
+    def __init__(
+        self,
+        run_dir: Path = DEFAULT_RUN_DIR,
+        to_agent_bin: Path | None = DEFAULT_TO_AGENT,
+        expected_owner: str | None = DEFAULT_OWNER,
+    ) -> None:
+        self.run_dir = run_dir.resolve()
+        self.queue_dir = self.run_dir / "queue"
+        self.archive_dir = self.queue_dir / "archive"
+        self.to_agent_bin = to_agent_bin
+        self.expected_owner = expected_owner
+        self.jobs: list[Job] = []
+        self._seen_ids: set[str] = set()
+        self._lock = threading.Lock()
+        self.queue_dir.mkdir(parents=True, exist_ok=True)
+        self.archive_dir.mkdir(parents=True, exist_ok=True)
+
+    def poll_queue(self) -> int:
+        """Scan queue_dir for new *.json job manifests. Returns number of new jobs."""
+        added = 0
+        if not self.queue_dir.exists():
+            return 0
+        for path in sorted(self.queue_dir.glob("*.json")):
+            try:
+                data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            job_id = str(data.get("job_id") or path.stem)
+            with self._lock:
+                if job_id in self._seen_ids:
+                    continue
+                job = Job(
+                    job_id=job_id,
+                    conv_id=str(data.get("conv_id", "")),
+                    label=str(data.get("label", path.stem)),
+                    script=Path(str(data.get("script", ""))),
+                    sha256=str(data.get("sha256", "")),
+                    run_as=str(data.get("run_as", "root")),
+                    summary=str(data.get("summary", "")),
+                    queued_at=str(data.get("queued_at", "")),
+                    manifest_path=path,
+                )
+                self._seen_ids.add(job_id)
+                self.jobs.insert(0, job)
+                added += 1
+        return added
+
+    def _archive_manifest(self, job: Job) -> None:
+        try:
+            if job.manifest_path.exists():
+                dest = self.archive_dir / job.manifest_path.name
+                os.replace(job.manifest_path, dest)
+                job.manifest_path = dest
+        except OSError:
+            pass
+
+    def start_job(self, job: Job) -> tuple[bool, str]:
+        with job.lock:
+            if job.status != STATUS_WAIT:
+                return False, f"Job is {job.status}, not WAIT"
+            ok, msg = verify_script_security(
+                job.script, job.sha256, self.run_dir, expected_owner=self.expected_owner
+            )
+            if not ok:
+                job.status = STATUS_FAIL
+                job.rc = 126
+                job.error_note = msg
+                job.output.append(f"SECURITY CHECK FAILED: {msg}")
+                self._archive_manifest(job)
+                return False, msg
+            job.status = STATUS_RUN
+            job.started_at = time.monotonic()
+            job.output.clear()
+            job.output.append(f"=== Starting {job.label} (as {job.run_as}) ===")
+
+        t = threading.Thread(target=self._run_worker, args=(job,), daemon=True)
+        t.start()
+        return True, "Started"
+
+    def _build_cmd(self, job: Job) -> list[str]:
+        if job.run_as and job.run_as != "root" and USER_RE.fullmatch(job.run_as) and os.geteuid() == 0:
+            return ["runuser", "-u", job.run_as, "--", "bash", str(job.script)]
+        return ["bash", str(job.script)]
+
+    def _run_worker(self, job: Job) -> None:
+        to_agent_proc: subprocess.Popen[bytes] | None = None
+        if self.to_agent_bin and self.to_agent_bin.exists() and job.conv_id:
+            try:
+                to_agent_proc = subprocess.Popen(
+                    [str(self.to_agent_bin), "-c", job.conv_id, job.label],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError as exc:
+                job.append_output(f"[agent-runner] warning: failed to launch to-agent: {exc}")
+
+        rc = 1
+        try:
+            proc = subprocess.Popen(
+                self._build_cmd(job),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            with job.lock:
+                job.proc = proc
+
+            assert proc.stdout is not None
+            for raw_line in iter(proc.stdout.readline, b""):
+                text = raw_line.decode("utf-8", errors="replace")
+                job.append_output(text)
+                if to_agent_proc and to_agent_proc.stdin:
+                    try:
+                        to_agent_proc.stdin.write(raw_line)
+                        to_agent_proc.stdin.flush()
+                    except BrokenPipeError:
+                        pass
+            proc.stdout.close()
+            rc = proc.wait()
+        except Exception as exc:
+            job.append_output(f"[agent-runner] execution error: {exc}")
+            rc = 1
+        finally:
+            if to_agent_proc:
+                try:
+                    if to_agent_proc.stdin:
+                        to_agent_proc.stdin.close()
+                    _, ta_err = to_agent_proc.communicate(timeout=15)
+                    job.to_agent_rc = to_agent_proc.returncode
+                    if to_agent_proc.returncode != 0 and ta_err:
+                        job.append_output(
+                            f"[to-agent exit {to_agent_proc.returncode}]: "
+                            + ta_err.decode("utf-8", errors="replace").strip()
+                        )
+                except Exception as exc:
+                    job.append_output(f"[agent-runner] to-agent close warning: {exc}")
+
+            with job.lock:
+                job.proc = None
+                job.rc = rc
+                job.finished_at = time.monotonic()
+                job.status = STATUS_PASS if rc == 0 else STATUS_FAIL
+                delivery = (
+                    "delivered to to-agent"
+                    if job.to_agent_rc == 0
+                    else (f"to-agent rc={job.to_agent_rc}" if job.to_agent_rc is not None else "no to-agent")
+                )
+                job.output.append(f"=== [{job.status}] exit {rc} ({job.elapsed_str()}) | {delivery} ===")
+            self._archive_manifest(job)
+
+    def kill_job(self, job: Job) -> bool:
+        with job.lock:
+            proc = job.proc
+            if job.status != STATUS_RUN or proc is None:
+                return False
+        job.append_output("[agent-runner] Sending SIGTERM to process group...")
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+
+        def escalate() -> None:
+            time.sleep(5)
+            if proc.poll() is None:
+                job.append_output("[agent-runner] Escalating to SIGKILL...")
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        threading.Thread(target=escalate, daemon=True).start()
+        return True
+
+    def dismiss_job(self, job: Job) -> str:
+        """Dismiss a WAIT job (-> SKIP) or remove a finished/failed/skipped job from view."""
+        with job.lock:
+            if job.status == STATUS_WAIT:
+                job.status = STATUS_SKIP
+                job.output.append("=== [SKIP] Dismissed by user ===")
+                self._archive_manifest(job)
+                return "skipped"
+            if job.status in (STATUS_PASS, STATUS_FAIL, STATUS_SKIP):
+                with self._lock:
+                    self.jobs = [j for j in self.jobs if j.job_id != job.job_id]
+                return "removed"
+        return ""
+
+    def clear_passed(self) -> int:
+        """Clear PASS and SKIP jobs from the list, keeping WAIT, RUN, and FAIL."""
+        with self._lock:
+            before = len(self.jobs)
+            self.jobs = [j for j in self.jobs if j.status in (STATUS_WAIT, STATUS_RUN, STATUS_FAIL)]
+            return before - len(self.jobs)
+
+    def counts(self) -> dict[str, int]:
+        c = {STATUS_WAIT: 0, STATUS_RUN: 0, STATUS_PASS: 0, STATUS_FAIL: 0, STATUS_SKIP: 0}
+        with self._lock:
+            for j in self.jobs:
+                c[j.status] = c.get(j.status, 0) + 1
+        return c
+
+    def snapshot_jobs(self) -> list[Job]:
+        with self._lock:
+            return list(self.jobs)
+
+
+@dataclasses.dataclass(frozen=True)
+class AnsiStyle:
+    fg: int = -1       # -1 = terminal default, 0..255 = xterm color index
+    bg: int = -1       # -1 = terminal default, 0..255 = xterm color index
+    bold: bool = False
+    dim: bool = False
+    italic: bool = False
+    underline: bool = False
+    reverse: bool = False
+
+
+DEFAULT_STYLE = AnsiStyle()
+
+# Matches OSC, CSI (capturing params + final byte), charset, or 2-byte ESC sequences.
+_ANSI_TOKEN_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[([0-?]*[ -/]*)([@-~])"
+    r"|\x1b[()][0-9A-Za-z]"
+    r"|\x1b[@-Z\\-_]"
+)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CUBE_LEVELS = (0, 95, 135, 175, 215, 255)
+
+
+def rgb_to_xterm256(r: int, g: int, b: int) -> int:
+    """Map 24-bit RGB (0..255) to the nearest xterm-256 color index (16..255)."""
+    r = max(0, min(255, r))
+    g = max(0, min(255, g))
+    b = max(0, min(255, b))
+
+    def _nearest_cube(v: int) -> int:
+        best_i = 0
+        best_d = 999999
+        for i, lvl in enumerate(_CUBE_LEVELS):
+            d = (v - lvl) ** 2
+            if d < best_d:
+                best_d = d
+                best_i = i
+        return best_i
+
+    ri, gi, bi = _nearest_cube(r), _nearest_cube(g), _nearest_cube(b)
+    cr, cg, cb = _CUBE_LEVELS[ri], _CUBE_LEVELS[gi], _CUBE_LEVELS[bi]
+    cube_idx = 16 + 36 * ri + 6 * gi + bi
+    cube_dist = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+
+    gray_avg = (r + g + b) / 3.0
+    gray_step = max(0, min(23, int(round((gray_avg - 8.0) / 10.0))))
+    gv = 8 + 10 * gray_step
+    gray_idx = 232 + gray_step
+    gray_dist = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2
+
+    return gray_idx if gray_dist < cube_dist else cube_idx
+
+
+def xterm256_to_ansi8(idx: int) -> int:
+    """Map an xterm-256 color index (0..255) to a standard 8-color index (0..7)."""
+    if idx < 0:
+        return -1
+    if idx < 8:
+        return idx
+    if idx < 16:
+        return idx - 8
+    if idx < 232:
+        c = idx - 16
+        r = _CUBE_LEVELS[c // 36]
+        g = _CUBE_LEVELS[(c % 36) // 6]
+        b = _CUBE_LEVELS[c % 6]
+        return (1 if r >= 128 else 0) | (2 if g >= 128 else 0) | (4 if b >= 128 else 0)
+    return 7 if idx >= 244 else 0
+
+
+def _parse_int(tok: str, default: int = 0) -> int | None:
+    if tok == "":
+        return default
+    try:
+        return int(tok)
+    except ValueError:
+        return None
+
+
+def _apply_sgr(style: AnsiStyle, params_str: str) -> AnsiStyle:
+    """Apply an ANSI SGR parameter string (e.g. '1;32' or '38;5;208') to style."""
+    if not params_str:
+        return DEFAULT_STYLE
+
+    fg = style.fg
+    bg = style.bg
+    bold = style.bold
+    dim = style.dim
+    italic = style.italic
+    underline = style.underline
+    reverse = style.reverse
+
+    tokens = params_str.split(";")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        # Handle ITU T.416 colon-separated extended colors (38:5:N, 38:2:R:G:B, 38:2::R:G:B)
+        if ":" in tok:
+            sub = tok.split(":")
+            head = _parse_int(sub[0], -1)
+            if head in (38, 48) and len(sub) >= 3:
+                mode = _parse_int(sub[1], -1)
+                color_val: int | None = None
+                if mode == 5:
+                    n = _parse_int(sub[2], -1)
+                    if n is not None and 0 <= n <= 255:
+                        color_val = n
+                elif mode == 2:
+                    # 38:2:R:G:B or 38:2:<colorspace>:R:G:B
+                    rgb_parts = sub[3:6] if len(sub) >= 6 else sub[2:5]
+                    if len(rgb_parts) == 3:
+                        rv = _parse_int(rgb_parts[0], -1)
+                        gv = _parse_int(rgb_parts[1], -1)
+                        bv = _parse_int(rgb_parts[2], -1)
+                        if rv is not None and gv is not None and bv is not None and rv >= 0 and gv >= 0 and bv >= 0:
+                            color_val = rgb_to_xterm256(rv, gv, bv)
+                if color_val is not None:
+                    if head == 38:
+                        fg = color_val
+                    else:
+                        bg = color_val
+            i += 1
+            continue
+
+        code = _parse_int(tok, 0)
+        if code is None:
+            i += 1
+            continue
+
+        if code == 0:
+            fg, bg = -1, -1
+            bold = dim = italic = underline = reverse = False
+        elif code == 1:
+            bold = True
+        elif code == 2:
+            dim = True
+        elif code == 3:
+            italic = True
+        elif code == 4:
+            underline = True
+        elif code == 7:
+            reverse = True
+        elif code in (21, 22):
+            bold = False
+            dim = False
+        elif code == 23:
+            italic = False
+        elif code == 24:
+            underline = False
+        elif code == 27:
+            reverse = False
+        elif 30 <= code <= 37:
+            fg = code - 30
+        elif code == 39:
+            fg = -1
+        elif 40 <= code <= 47:
+            bg = code - 40
+        elif code == 49:
+            bg = -1
+        elif 90 <= code <= 97:
+            fg = 8 + (code - 90)
+        elif 100 <= code <= 107:
+            bg = 8 + (code - 100)
+        elif code in (38, 48):
+            if i + 1 < len(tokens):
+                mode = _parse_int(tokens[i + 1], -1)
+                if mode == 5 and i + 2 < len(tokens):
+                    n = _parse_int(tokens[i + 2], -1)
+                    if n is not None and 0 <= n <= 255:
+                        if code == 38:
+                            fg = n
+                        else:
+                            bg = n
+                    i += 3
+                    continue
+                if mode == 2 and i + 4 < len(tokens):
+                    rv = _parse_int(tokens[i + 2], -1)
+                    gv = _parse_int(tokens[i + 3], -1)
+                    bv = _parse_int(tokens[i + 4], -1)
+                    if rv is not None and gv is not None and bv is not None and rv >= 0 and gv >= 0 and bv >= 0:
+                        c = rgb_to_xterm256(rv, gv, bv)
+                        if code == 38:
+                            fg = c
+                        else:
+                            bg = c
+                    i += 5
+                    continue
+        i += 1
+
+    return AnsiStyle(
+        fg=fg,
+        bg=bg,
+        bold=bold,
+        dim=dim,
+        italic=italic,
+        underline=underline,
+        reverse=reverse,
+    )
+
+
+def parse_ansi_line(
+    line: str,
+    initial_style: AnsiStyle = DEFAULT_STYLE,
+) -> tuple[list[tuple[str, AnsiStyle]], AnsiStyle]:
+    """Parse ANSI escape sequences in a line into styled text segments.
+
+    SGR sequences update the active AnsiStyle; non-SGR CSI/OSC/ESC sequences
+    and stray C0 control characters are stripped. Embedded carriage returns
+    keep the last non-empty overwritten segment.
+    """
+    if "\r" in line:
+        parts = [p for p in line.split("\r") if p]
+        line = parts[-1] if parts else ""
+
+    segments: list[tuple[str, AnsiStyle]] = []
+    style = initial_style
+    pos = 0
+
+    for m in _ANSI_TOKEN_RE.finditer(line):
+        if m.start() > pos:
+            chunk = _CTRL_RE.sub("", line[pos : m.start()].expandtabs(4))
+            if chunk:
+                if segments and segments[-1][1] == style:
+                    segments[-1] = (segments[-1][0] + chunk, style)
+                else:
+                    segments.append((chunk, style))
+        csi_params, csi_final = m.group(1), m.group(2)
+        if csi_final == "m":
+            style = _apply_sgr(style, csi_params or "")
+        pos = m.end()
+
+    if pos < len(line):
+        chunk = _CTRL_RE.sub("", line[pos:].expandtabs(4))
+        if chunk:
+            if segments and segments[-1][1] == style:
+                segments[-1] = (segments[-1][0] + chunk, style)
+            else:
+                segments.append((chunk, style))
+
+    return segments, style
+
+
+def strip_ansi(line: str) -> str:
+    """Return plain visible text of a line with ANSI/control codes removed."""
+    segs, _ = parse_ansi_line(line)
+    return "".join(t for t, _ in segs)
+
+
+def safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    avail = w - x - 1
+    if avail <= 0:
+        return
+    try:
+        win.addnstr(y, x, text, avail, attr)
+    except curses.error:
+        pass
+
+
+def draw_box(win: Any, y: int, x: int, h: int, w: int, attr: int) -> None:
+    """Draw a full 4-sided Unicode rounded box (╭─╮│╰─╯)."""
+    if h < 2 or w < 2:
+        return
+    inner_w = w - 2
+    safe_addstr(win, y, x, "╭" + ("─" * inner_w) + "╮", attr)
+    for row in range(y + 1, y + h - 1):
+        safe_addstr(win, row, x, "│", attr)
+        safe_addstr(win, row, x + w - 1, "│", attr)
+    safe_addstr(win, y + h - 1, x, "╰" + ("─" * inner_w) + "╯", attr)
+
+
+class TUI:
+    def __init__(self, mgr: JobManager, bell: bool = False) -> None:
+        self.mgr = mgr
+        self.bell = bell
+        self.selected = 0
+        self.top_scroll = 0
+        self.bot_scroll = 0
+        self.follow = True
+        self.force_script_view = False
+        self.status_msg = ""
+        self.quit_warn_until = 0.0
+        self.host = socket.gethostname()
+        self.user = getpass.getuser()
+        self.use_256 = False
+        self._max_colors = 8
+        self._max_pairs = 64
+        self._ansi_pairs: dict[tuple[int, int], int] = {}
+        self._next_ansi_pair = 32
+
+    def run(self, stdscr: Any) -> None:
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        curses.start_color()
+        curses.use_default_colors()
+        self._max_colors = getattr(curses, "COLORS", 8)
+        self._max_pairs = getattr(curses, "COLOR_PAIRS", 64)
+        self._ansi_pairs.clear()
+        self._next_ansi_pair = 32
+        self.use_256 = self._max_colors >= 256
+        if self.use_256:
+            # 256-color palette matching approved mockup
+            hdr_bg = 17    # deep navy (#00005f, matches mockup #193a70)
+            sel_bg = 237   # dark slate highlight
+            bar_bg = 235   # charcoal footer (#262626)
+            curses.init_pair(1, 255, hdr_bg)   # header text
+            curses.init_pair(2, 220, -1)       # WAIT (amber yellow)
+            curses.init_pair(3, 81, -1)        # RUN (sky cyan)
+            curses.init_pair(4, 83, -1)        # PASS (bright green)
+            curses.init_pair(5, 203, -1)       # FAIL (coral red)
+            curses.init_pair(6, 252, bar_bg)   # footer text
+            curses.init_pair(7, 255, sel_bg)   # selected row text
+            curses.init_pair(8, 220, sel_bg)   # selected WAIT
+            curses.init_pair(9, 81, sel_bg)    # selected RUN
+            curses.init_pair(10, 83, sel_bg)   # selected PASS
+            curses.init_pair(11, 203, sel_bg)  # selected FAIL
+            curses.init_pair(12, 245, sel_bg)  # selected SKIP
+            curses.init_pair(13, 242, -1)      # box borders / subtle dividers
+            curses.init_pair(14, 246, -1)      # column headers / comments
+            # Header colored counters on hdr_bg
+            curses.init_pair(15, 220, hdr_bg)  # header WAIT
+            curses.init_pair(16, 81, hdr_bg)   # header RUN
+            curses.init_pair(17, 83, hdr_bg)   # header PASS
+            curses.init_pair(18, 203, hdr_bg)  # header FAIL
+            curses.init_pair(19, 250, hdr_bg)  # header clock
+            # Footer colored keycaps on bar_bg
+            curses.init_pair(20, 81, bar_bg)   # footer cyan key
+            curses.init_pair(21, 203, bar_bg)  # footer red key
+            curses.init_pair(22, 220, bar_bg)  # footer yellow key
+            curses.init_pair(23, 246, bar_bg)  # footer dim key
+        else:
+            curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLUE)
+            curses.init_pair(2, curses.COLOR_YELLOW, -1)
+            curses.init_pair(3, curses.COLOR_CYAN, -1)
+            curses.init_pair(4, curses.COLOR_GREEN, -1)
+            curses.init_pair(5, curses.COLOR_RED, -1)
+            curses.init_pair(6, curses.COLOR_WHITE, curses.COLOR_BLACK)
+            curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_BLUE)
+            curses.init_pair(8, curses.COLOR_YELLOW, curses.COLOR_BLUE)
+            curses.init_pair(9, curses.COLOR_CYAN, curses.COLOR_BLUE)
+            curses.init_pair(10, curses.COLOR_GREEN, curses.COLOR_BLUE)
+            curses.init_pair(11, curses.COLOR_RED, curses.COLOR_BLUE)
+            curses.init_pair(12, curses.COLOR_WHITE, curses.COLOR_BLUE)
+            curses.init_pair(13, curses.COLOR_WHITE, -1)
+            curses.init_pair(14, curses.COLOR_WHITE, -1)
+            curses.init_pair(15, curses.COLOR_YELLOW, curses.COLOR_BLUE)
+            curses.init_pair(16, curses.COLOR_CYAN, curses.COLOR_BLUE)
+            curses.init_pair(17, curses.COLOR_GREEN, curses.COLOR_BLUE)
+            curses.init_pair(18, curses.COLOR_RED, curses.COLOR_BLUE)
+            curses.init_pair(19, curses.COLOR_WHITE, curses.COLOR_BLUE)
+            curses.init_pair(20, curses.COLOR_CYAN, curses.COLOR_BLACK)
+            curses.init_pair(21, curses.COLOR_RED, curses.COLOR_BLACK)
+            curses.init_pair(22, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+            curses.init_pair(23, curses.COLOR_WHITE, curses.COLOR_BLACK)
+
+        last_poll = 0.0
+        while True:
+            now = time.monotonic()
+            if now - last_poll >= 0.5:
+                added = self.mgr.poll_queue()
+                if added > 0 and self.bell:
+                    curses.beep()
+                last_poll = now
+
+            self._draw(stdscr)
+            ch = stdscr.getch()
+            if ch == -1:
+                time.sleep(0.05)
+                continue
+            if self._handle_key(ch):
+                break
+
+    def _map_color(self, color: int) -> tuple[int, bool]:
+        """Map an xterm color index to (curses_color, extra_bold) for current terminal."""
+        if color < 0:
+            return -1, False
+        if self._max_colors >= 256:
+            return color, False
+        if self._max_colors >= 16:
+            if color < 16:
+                return color, False
+            return xterm256_to_ansi8(color), False
+        if 8 <= color <= 15:
+            return color - 8, True
+        if color < 8:
+            return color, False
+        return xterm256_to_ansi8(color), False
+
+    def _ansi_attr(self, style: AnsiStyle, default_attr: int = 0) -> int:
+        """Translate an AnsiStyle into curses attributes, allocating color pairs on demand."""
+        if style == DEFAULT_STYLE:
+            return default_attr
+        fg, fg_bright_bold = self._map_color(style.fg)
+        bg, _ = self._map_color(style.bg)
+        pair_num = 0
+        if (fg, bg) != (-1, -1):
+            pair_num = self._ansi_pairs.get((fg, bg), 0)
+            if pair_num == 0 and self._next_ansi_pair < self._max_pairs:
+                try:
+                    curses.init_pair(self._next_ansi_pair, fg, bg)
+                    pair_num = self._next_ansi_pair
+                    self._ansi_pairs[(fg, bg)] = pair_num
+                    self._next_ansi_pair += 1
+                except curses.error:
+                    pair_num = 0
+        attr = curses.color_pair(pair_num)
+        if style.bold or fg_bright_bold:
+            attr |= curses.A_BOLD
+        if style.dim:
+            attr |= curses.A_DIM
+        if style.italic:
+            attr |= getattr(curses, "A_ITALIC", 0)
+        if style.underline:
+            attr |= curses.A_UNDERLINE
+        if style.reverse:
+            attr |= curses.A_REVERSE
+        return attr
+
+    def _draw_ansi_line(
+        self,
+        win: Any,
+        y: int,
+        x: int,
+        max_w: int,
+        line: str,
+        default_attr: int = 0,
+    ) -> None:
+        segments, _ = parse_ansi_line(line)
+        col = 0
+        for seg_text, style in segments:
+            rem = max_w - col
+            if rem <= 0:
+                break
+            chunk = seg_text[:rem]
+            safe_addstr(win, y, x + col, chunk, self._ansi_attr(style, default_attr))
+            col += len(chunk)
+
+    def _status_attr(self, status: str, selected: bool = False) -> int:
+        if selected:
+            if status == STATUS_WAIT:
+                return curses.color_pair(8) | curses.A_BOLD
+            if status == STATUS_RUN:
+                return curses.color_pair(9) | curses.A_BOLD
+            if status == STATUS_PASS:
+                return curses.color_pair(10) | curses.A_BOLD
+            if status == STATUS_FAIL:
+                return curses.color_pair(11) | curses.A_BOLD
+            return curses.color_pair(12)
+        if status == STATUS_WAIT:
+            return curses.color_pair(2) | curses.A_BOLD
+        if status == STATUS_RUN:
+            return curses.color_pair(3) | curses.A_BOLD
+        if status == STATUS_PASS:
+            return curses.color_pair(4) | curses.A_BOLD
+        if status == STATUS_FAIL:
+            return curses.color_pair(5) | curses.A_BOLD
+        return curses.color_pair(14)
+
+    def _draw(self, stdscr: Any) -> None:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        if h < 12 or w < 40:
+            safe_addstr(stdscr, 0, 0, "Terminal too small (need >= 40x12)", curses.A_BOLD)
+            stdscr.refresh()
+            return
+
+        jobs = self.mgr.snapshot_jobs()
+        if jobs:
+            self.selected = max(0, min(self.selected, len(jobs) - 1))
+        else:
+            self.selected = 0
+
+        # 1. Top Header Bar: left-aligned queue stats (no host), optional right-aligned clock
+        cnt = self.mgr.counts()
+        safe_addstr(stdscr, 0, 0, " " * (w - 1), curses.color_pair(1))
+        cx = 1
+        for text, pair in [
+            (f"{cnt[STATUS_WAIT]} WAIT  ", 15),
+            (f"{cnt[STATUS_RUN]} RUN  ", 16),
+            (f"{cnt[STATUS_PASS]} PASS  ", 17),
+            (f"{cnt[STATUS_FAIL]} FAIL", 18),
+        ]:
+            safe_addstr(stdscr, 0, cx, text, curses.color_pair(pair) | curses.A_BOLD)
+            cx += len(text)
+        title_tail = f"  |  agent-runner v{VERSION}"
+        if cx + len(title_tail) < w - 1:
+            safe_addstr(stdscr, 0, cx, title_tail, curses.color_pair(1) | curses.A_BOLD)
+            cx += len(title_tail)
+        clock = time.strftime("%H:%M:%S %Z")
+        if w - len(clock) - 2 > cx + 1:
+            safe_addstr(stdscr, 0, w - len(clock) - 2, clock, curses.color_pair(19))
+
+        # Pane geometry (full 4-sided boxes with 1-col margin)
+        box_x = 1
+        box_w = w - 2
+        avail_h = h - 2
+        top_h = max(7, int(avail_h * 0.42))
+        bot_y = 1 + top_h
+        bot_h = h - 1 - bot_y
+
+        # 2. Top Pane: Job Queue
+        draw_box(stdscr, 1, box_x, top_h, box_w, curses.color_pair(13))
+        safe_addstr(stdscr, 1, box_x + 2, " Job Queue  (parallel execution, SHA-256 verified) ", curses.color_pair(3) | curses.A_BOLD)
+
+        col_hdr = f"  {'STATUS':<7} {'LABEL':<22} {'USER':<7} {'TIME':<6} {'RC':<4} SUMMARY"
+        safe_addstr(stdscr, 2, box_x + 1, col_hdr[: box_w - 2], curses.color_pair(14) | curses.A_BOLD)
+        safe_addstr(stdscr, 3, box_x + 1, "─" * (box_w - 2), curses.color_pair(13))
+
+        list_rows = max(1, top_h - 4)
+        if self.selected < self.top_scroll:
+            self.top_scroll = self.selected
+        elif self.selected >= self.top_scroll + list_rows:
+            self.top_scroll = self.selected - list_rows + 1
+
+        if not jobs:
+            safe_addstr(
+                stdscr, 4, box_x + 3,
+                f"(Queue empty — waiting for jobs in {self.mgr.queue_dir}/)",
+                curses.color_pair(14),
+            )
+        else:
+            inner_w = box_w - 2
+            for row_idx in range(list_rows):
+                idx = self.top_scroll + row_idx
+                if idx >= len(jobs):
+                    break
+                j = jobs[idx]
+                y = 4 + row_idx
+                badge = f"[{j.status:<4}]"
+                rc_s = "-" if j.rc is None else str(j.rc)
+                if j.status == STATUS_RUN:
+                    rc_s = ".."
+                line_rest = f" {j.label[:22]:<22} {j.run_as[:7]:<7} {j.elapsed_str():<6} {rc_s:<4} {j.summary}"
+                max_rest = max(0, inner_w - 9)
+                if idx == self.selected:
+                    sel_attr = curses.color_pair(7) | curses.A_BOLD
+                    safe_addstr(stdscr, y, box_x + 1, " " * inner_w, sel_attr)
+                    safe_addstr(stdscr, y, box_x + 1, "▸", sel_attr)
+                    safe_addstr(stdscr, y, box_x + 3, badge, self._status_attr(j.status, selected=True))
+                    safe_addstr(stdscr, y, box_x + 10, line_rest[:max_rest], sel_attr)
+                else:
+                    safe_addstr(stdscr, y, box_x + 3, badge, self._status_attr(j.status, selected=False))
+                    safe_addstr(stdscr, y, box_x + 10, line_rest[:max_rest], 0)
+
+        # 3. Bottom Pane: Preview / Live Output
+        draw_box(stdscr, bot_y, box_x, bot_h, box_w, curses.color_pair(13))
+        sel_job = jobs[self.selected] if jobs else None
+        if sel_job is None:
+            safe_addstr(stdscr, bot_y, box_x + 2, " Preview / Live Output ", curses.color_pair(14) | curses.A_BOLD)
+        else:
+            show_script = self.force_script_view or sel_job.status == STATUS_WAIT
+            mode_tag = "Preview" if show_script else "Live Output"
+            b_title = (
+                f" {mode_tag}: {sel_job.label} [{sel_job.status}]  "
+                f"sha256:{sel_job.sha256[:10]}..  |  Follow: {'ON' if self.follow else 'OFF'} "
+            )
+            safe_addstr(stdscr, bot_y, box_x + 2, b_title[: box_w - 4], self._status_attr(sel_job.status))
+
+            lines = sel_job.read_script_preview() if show_script else sel_job.get_output_lines()
+            view_rows = max(1, bot_h - 2)
+            max_scroll = max(0, len(lines) - view_rows)
+            if self.follow and not show_script:
+                self.bot_scroll = max_scroll
+            else:
+                self.bot_scroll = max(0, min(self.bot_scroll, max_scroll))
+
+            max_line_w = box_w - 4
+            for r in range(view_rows):
+                li = self.bot_scroll + r
+                if li >= len(lines):
+                    break
+                raw_line = lines[li]
+                if show_script:
+                    txt = raw_line.expandtabs(4)[:max_line_w]
+                    attr = 0
+                    if txt.startswith("#!"):
+                        attr = curses.color_pair(3)
+                    elif txt.startswith("# "):
+                        attr = curses.color_pair(14)
+                    safe_addstr(stdscr, bot_y + 1 + r, box_x + 2, txt, attr)
+                else:
+                    default_attr = 0
+                    if raw_line.startswith("=== [PASS]"):
+                        default_attr = curses.color_pair(4) | curses.A_BOLD
+                    elif raw_line.startswith("=== [FAIL]") or raw_line.startswith("SECURITY CHECK FAILED"):
+                        default_attr = curses.color_pair(5) | curses.A_BOLD
+                    self._draw_ansi_line(stdscr, bot_y + 1 + r, box_x + 2, max_line_w, raw_line, default_attr)
+
+        # 4. Bottom Hotkey Bar with colored keycaps
+        safe_addstr(stdscr, h - 1, 0, " " * (w - 1), curses.color_pair(6))
+        if self.status_msg and time.monotonic() < self.quit_warn_until:
+            safe_addstr(stdscr, h - 1, 1, self.status_msg, curses.color_pair(22) | curses.A_BOLD)
+        else:
+            kx = 1
+            for key_s, pair, desc in [
+                ("[Enter]", 20, "Run "),
+                ("[x]", 21, "Kill "),
+                ("[d]", 22, "Dismiss "),
+                ("[c]", 23, "Clear "),
+                ("[q]", 23, "Quit"),
+            ]:
+                if kx + len(key_s) >= w - 1:
+                    break
+                safe_addstr(stdscr, h - 1, kx, key_s, curses.color_pair(pair) | curses.A_BOLD)
+                kx += len(key_s)
+                safe_addstr(stdscr, h - 1, kx, desc, curses.color_pair(6))
+                kx += len(desc)
+        stdscr.refresh()
+
+    def _flash(self, msg: str, secs: float = 3.0) -> None:
+        self.status_msg = f" {msg}"
+        self.quit_warn_until = time.monotonic() + secs
+
+    def _handle_key(self, ch: int) -> bool:
+        jobs = self.mgr.snapshot_jobs()
+        sel = jobs[self.selected] if jobs else None
+
+        if ch in (curses.KEY_UP, ord("k")):
+            if self.selected > 0:
+                self.selected -= 1
+                self.bot_scroll = 0
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            if self.selected < len(jobs) - 1:
+                self.selected += 1
+                self.bot_scroll = 0
+        elif ch in (10, 13, curses.KEY_ENTER):
+            if sel:
+                ok, msg = self.mgr.start_job(sel)
+                if ok:
+                    self.force_script_view = False
+                    self.follow = True
+                    self._flash(f"Started {sel.label}")
+                else:
+                    self._flash(msg)
+        elif ch == ord("v"):
+            self.force_script_view = not self.force_script_view
+            self.bot_scroll = 0
+        elif ch == ord("f"):
+            self.follow = not self.follow
+            self._flash(f"Auto-follow: {'ON' if self.follow else 'OFF'}")
+        elif ch in (curses.KEY_PPAGE, ord("[")):
+            self.follow = False
+            self.bot_scroll = max(0, self.bot_scroll - 10)
+        elif ch in (curses.KEY_NPAGE, ord("]")):
+            self.bot_scroll += 10
+        elif ch == ord("x"):
+            if sel and self.mgr.kill_job(sel):
+                self._flash(f"Sent SIGTERM to {sel.label}")
+        elif ch == ord("d"):
+            if sel:
+                res = self.mgr.dismiss_job(sel)
+                if res == "skipped":
+                    self._flash(f"Dismissed {sel.label}")
+                elif res == "removed":
+                    self._flash(f"Removed {sel.label}")
+        elif ch == ord("c"):
+            n = self.mgr.clear_passed()
+            self._flash(f"Cleared {n} passed/skipped job(s) (FAIL kept)")
+        elif ch == ord("q"):
+            running = self.mgr.counts()[STATUS_RUN]
+            if running > 0 and time.monotonic() >= self.quit_warn_until:
+                self._flash(f"{running} job(s) still running! Press q again within 4s to quit.", 4.0)
+                return False
+            return True
+        return False
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="agent-runner ncurses job queue TUI")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
+    p.add_argument("--run-dir", default=str(DEFAULT_RUN_DIR), help="Base agent-run directory")
+    p.add_argument("--to-agent", default=str(DEFAULT_TO_AGENT), help="Path to to-agent binary")
+    p.add_argument("--owner", default=DEFAULT_OWNER, help="Expected script owner (empty to disable)")
+    p.add_argument("--bell", action="store_true", help="Ring terminal bell when new jobs arrive")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    locale.setlocale(locale.LC_ALL, "")
+    args = parse_args(argv)
+    mgr = JobManager(
+        run_dir=Path(args.run_dir),
+        to_agent_bin=Path(args.to_agent) if args.to_agent else None,
+        expected_owner=args.owner or None,
+    )
+    tui = TUI(mgr, bell=args.bell)
+    curses.wrapper(tui.run)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

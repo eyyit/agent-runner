@@ -1,0 +1,8 @@
+{
+  "agent_user": "agent",
+  "operator_user": "admin",
+  "allowed_run_as": ["root", "admin"],
+  "run_dir": "/home/agent/.agent-run",
+  "inbox_dir": "/home/agent/.agent-inbox",
+  "to_agent_bin": "/usr/local/bin/to-agent"
+}

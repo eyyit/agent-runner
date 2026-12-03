@@ -1,0 +1,8 @@
+# Example /etc/sudoers.d/agent-tier1 (install with mode 0440 root:root and verify via visudo -cf)
+#
+# Grant the unprivileged AI agent user ONLY narrow, isolated, zero-shell Python (-I)
+# wrappers for safe read-only or sandboxed work.
+# NEVER add /usr/local/sbin/act-* root action helpers or arbitrary scripts here!
+
+agent ALL=(root) NOPASSWD: /usr/local/bin/agent-sandbox-test
+agent ALL=(root) NOPASSWD: /usr/local/bin/agent-logs-ro

@@ -1,0 +1,666 @@
+#!/usr/bin/python3 -I
+"""Push command output into $AGENT_INBOX_DIR with per-label locking and start notifications.
+
+Usage:
+    <cmd> | to-agent [-c CONV_ID] [LABEL]
+    to-agent [-c CONV_ID] [LABEL] -- <cmd> [args...]
+    to-agent --status
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import fcntl
+import getpass
+import json
+import os
+import pwd
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+VERSION = "2.0.0"
+DEFAULT_CONFIG_PATH = Path("/etc/agent-runner.json")
+
+
+def _load_config() -> dict[str, Any]:
+    cfg_path = Path(os.environ.get("AGENT_RUNNER_CONFIG", str(DEFAULT_CONFIG_PATH)))
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _default_owner(cfg: dict[str, Any]) -> str:
+    return os.environ.get("AGENT_USER") or str(cfg.get("agent_user") or getpass.getuser())
+
+
+def _default_inbox(cfg: dict[str, Any], owner: str) -> Path:
+    env_dir = os.environ.get("AGENT_INBOX_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if cfg.get("inbox_dir"):
+        return Path(str(cfg["inbox_dir"]))
+    try:
+        return Path(pwd.getpwnam(owner).pw_dir) / ".agent-inbox"
+    except KeyError:
+        return Path.home() / ".agent-inbox"
+
+
+_CFG = _load_config()
+DEFAULT_OWNER = _default_owner(_CFG)
+DEFAULT_INBOX = _default_inbox(_CFG, DEFAULT_OWNER)
+MAX_FILES = 50
+EX_TEMPFAIL = 75
+
+CONV_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def resolve_owner(owner: str) -> tuple[int, int] | None:
+    if os.geteuid() != 0:
+        return None
+    try:
+        pw = pwd.getpwnam(owner)
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return None
+
+
+def ensure_dir(path: Path, mode: int, owner_ids: tuple[int, int] | None) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, mode)
+    if owner_ids is not None:
+        os.chown(path, owner_ids[0], owner_ids[1])
+
+
+def sanitize_label(raw: str, default: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-.")
+    if not cleaned:
+        return default
+    return cleaned[:80]
+
+
+def validate_conv_id(raw: str) -> str:
+    if not raw or not CONV_RE.fullmatch(raw) or ".." in raw or raw.startswith("."):
+        raise ValueError(f"Invalid conversation id: {raw!r}")
+    return raw
+
+
+def atomic_write_bytes(
+    directory: Path,
+    target: Path,
+    data: bytes,
+    owner_ids: tuple[int, int] | None,
+    prefix: str = ".copy.",
+) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(directory))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        if owner_ids is not None:
+            os.fchown(fd, owner_ids[0], owner_ids[1])
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_copy(
+    src: Path,
+    target: Path,
+    owner_ids: tuple[int, int] | None,
+) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".copy.", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        if owner_ids is not None:
+            os.fchown(fd, owner_ids[0], owner_ids[1])
+        with src.open("rb") as rfh, os.fdopen(fd, "wb") as wfh:
+            while True:
+                chunk = rfh.read(65536)
+                if not chunk:
+                    break
+                wfh.write(chunk)
+            wfh.flush()
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_lock_info(fd: int) -> dict[str, Any]:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 8192).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def format_lock_holder(info: dict[str, Any]) -> str:
+    parts = []
+    if info.get("pid"):
+        parts.append(f"pid {info['pid']}")
+    if info.get("user"):
+        parts.append(f"user {info['user']}")
+    if info.get("conv_id"):
+        parts.append(f"conv {info['conv_id']}")
+    if info.get("started_at"):
+        parts.append(f"started {info['started_at']}")
+    return ", ".join(parts) if parts else "active lock held by another process"
+
+
+def acquire_label_lock(
+    inbox: Path,
+    label: str,
+    meta: dict[str, Any],
+    owner_ids: tuple[int, int] | None,
+    wait: bool,
+    lock_timeout: float | None,
+    quiet: bool,
+) -> int:
+    lock_dir = inbox / ".locks"
+    ensure_dir(lock_dir, 0o700, owner_ids)
+    lock_path = lock_dir / f"{label}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        if owner_ids is not None:
+            os.fchown(fd, owner_ids[0], owner_ids[1])
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = format_lock_holder(read_lock_info(fd))
+            if wait:
+                if not quiet:
+                    print(
+                        f"[to-agent] Waiting for lock on label '{label}' ({holder})...",
+                        file=sys.stderr,
+                    )
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif lock_timeout is not None and lock_timeout > 0:
+                if not quiet:
+                    print(
+                        f"[to-agent] Waiting up to {lock_timeout:g}s for lock on label '{label}' ({holder})...",
+                        file=sys.stderr,
+                    )
+                deadline = time.monotonic() + lock_timeout
+                acquired = False
+                while time.monotonic() < deadline:
+                    time.sleep(0.2)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except BlockingIOError:
+                        continue
+                if not acquired:
+                    holder = format_lock_holder(read_lock_info(fd))
+                    print(
+                        f"to-agent: timed out waiting for lock on label '{label}' ({holder}).",
+                        file=sys.stderr,
+                    )
+                    os.close(fd)
+                    sys.exit(EX_TEMPFAIL)
+            else:
+                print(
+                    f"to-agent: label '{label}' is already running ({holder}). "
+                    f"Do not run again (pass --wait, --lock-timeout, or --no-lock to override).",
+                    file=sys.stderr,
+                )
+                os.close(fd)
+                sys.exit(EX_TEMPFAIL)
+
+        payload = (json.dumps(meta, sort_keys=True) + "\n").encode("utf-8")
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, payload)
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def show_lock_status(inbox: Path) -> int:
+    lock_dir = inbox / ".locks"
+    if not lock_dir.is_dir():
+        print("No active to-agent locks.")
+        return 0
+
+    active: list[tuple[str, dict[str, Any]]] = []
+    for path in sorted(lock_dir.glob("*.lock")):
+        try:
+            fd = os.open(str(path), os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                active.append((path.stem, read_lock_info(fd)))
+        finally:
+            os.close(fd)
+
+    if not active:
+        print("No active to-agent locks.")
+        return 0
+
+    for label, info in active:
+        print(f"{label}: {format_lock_holder(info)}")
+    return 0
+
+
+def write_started_marker(
+    inbox: Path,
+    conv_id: str,
+    meta: dict[str, Any],
+    owner_ids: tuple[int, int] | None,
+) -> None:
+    lines = [
+        "# status: started",
+        f"# label: {meta['label']}",
+        f"# pid: {meta['pid']}",
+        f"# user: {meta['user']}",
+        f"# cwd: {meta['cwd']}",
+        f"# mode: {meta['mode']}",
+        f"# started_at: {meta['started_at']}",
+        f"# first_input_at: {meta['first_input_at']}",
+    ]
+    if conv_id:
+        lines.append(f"# conv: {conv_id}")
+    data = ("\n".join(lines) + "\n").encode("utf-8")
+    atomic_write_bytes(inbox, inbox / "latest.started", data, owner_ids, prefix=".start.")
+    if conv_id:
+        atomic_write_bytes(
+            inbox, inbox / f"conv-{conv_id}.started", data, owner_ids, prefix=".start."
+        )
+
+
+def prune_old_files(inbox: Path, pattern: str, max_files: int = MAX_FILES) -> None:
+    files = sorted(
+        inbox.glob(pattern),
+        key=lambda p: p.stat().st_mtime_ns if p.exists() else 0,
+        reverse=True,
+    )
+    for old in files[max_files:]:
+        try:
+            old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def split_exec_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
+    if "--" in argv:
+        idx = argv.index("--")
+        return argv[:idx], argv[idx + 1 :]
+    return argv, None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Examples:\n"
+        "  bash ~/.agent-run/job-r1.sh 2>&1 | tee /dev/tty | to-agent -c <conv-id> job-r1\n"
+        "  to-agent -c <conv-id> -- systemctl status nginx\n"
+        "  to-agent -c <conv-id> my-check -- docker ps\n"
+        "  to-agent --status\n"
+        "\n"
+        "Locking:\n"
+        "  Each label acquires an exclusive flock under <inbox>/.locks/<label>.lock.\n"
+        "  By default, concurrent runs of the same label exit immediately with code 75.\n"
+        "  Use --wait, --lock-timeout SECONDS, or --no-lock to override."
+    )
+    parser = argparse.ArgumentParser(
+        prog="to-agent",
+        description=(
+            "Capture piped output or a command's output into $AGENT_INBOX_DIR "
+            "with per-label flock locking and start-of-input notifications."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-c",
+        "--conv",
+        default="",
+        metavar="CONV_ID",
+        help="Conversation ID; also updates conv-<CONV_ID>.txt and conv-<CONV_ID>.started",
+    )
+    parser.add_argument(
+        "-l",
+        "--label",
+        dest="opt_label",
+        default="",
+        metavar="LABEL",
+        help="Explicit label for output filename and per-label lock (alternative to positional LABEL)",
+    )
+    lock_group = parser.add_mutually_exclusive_group()
+    lock_group.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait indefinitely for the per-label lock instead of failing immediately",
+    )
+    lock_group.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Wait up to SECONDS for the per-label lock before exiting 75",
+    )
+    lock_group.add_argument(
+        "--no-lock",
+        action="store_true",
+        help="Bypass per-label flock locking",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="List currently active per-label locks and exit",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress stderr status lines",
+    )
+    parser.add_argument(
+        "--inbox",
+        type=Path,
+        default=DEFAULT_INBOX,
+        metavar="DIR",
+        help=f"Override inbox directory (default: {DEFAULT_INBOX})",
+    )
+    parser.add_argument(
+        "--owner",
+        default=DEFAULT_OWNER,
+        metavar="USER",
+        help=f"File owner when run as root (default: {DEFAULT_OWNER})",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    parser.add_argument(
+        "label",
+        nargs="?",
+        default="",
+        help="Optional label (defaults to 'output' in pipe mode or command basename in exec mode)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    pre_args, exec_cmd = split_exec_argv(raw_argv)
+
+    parser = build_parser()
+    ns = parser.parse_args(pre_args)
+
+    if ns.lock_timeout is not None and ns.lock_timeout < 0:
+        parser.error("--lock-timeout must be >= 0")
+
+    inbox: Path = ns.inbox
+    owner_ids = resolve_owner(ns.owner)
+
+    try:
+        ensure_dir(inbox, 0o700, owner_ids)
+    except PermissionError:
+        print(
+            f"to-agent: permission denied accessing {inbox} (run as root or with sudo)",
+            file=sys.stderr,
+        )
+        return 1
+
+    if ns.status:
+        return show_lock_status(inbox)
+
+    if exec_cmd is not None and len(exec_cmd) == 0:
+        parser.error("expected a command after '--'")
+
+    conv_id = ""
+    if ns.conv:
+        try:
+            conv_id = validate_conv_id(ns.conv)
+        except ValueError as exc:
+            print(f"to-agent: {exc}", file=sys.stderr)
+            return 2
+
+    mode = "exec" if exec_cmd is not None else "pipe"
+    explicit_label = ns.opt_label or ns.label
+    if explicit_label:
+        label = sanitize_label(explicit_label, "cmd" if mode == "exec" else "output")
+    elif mode == "exec" and exec_cmd:
+        label = sanitize_label(Path(exec_cmd[0]).name, "cmd")
+    else:
+        label = "output"
+
+    now = dt.datetime.now().astimezone()
+    ts = now.strftime("%Y%m%d-%H%M%S")
+    iso = now.isoformat(timespec="seconds")
+    user = getpass.getuser()
+    cwd = os.getcwd()
+
+    lock_meta: dict[str, Any] = {
+        "pid": os.getpid(),
+        "user": user,
+        "label": label,
+        "conv_id": conv_id,
+        "mode": mode,
+        "started_at": iso,
+        "cwd": cwd,
+    }
+
+    lock_fd: int | None = None
+    if not ns.no_lock:
+        lock_fd = acquire_label_lock(
+            inbox=inbox,
+            label=label,
+            meta=lock_meta,
+            owner_ids=owner_ids,
+            wait=ns.wait,
+            lock_timeout=ns.lock_timeout,
+            quiet=ns.quiet,
+        )
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".tmp.", dir=str(inbox))
+    tmp_path = Path(tmp_name)
+    os.fchmod(tmp_fd, 0o600)
+    if owner_ids is not None:
+        os.fchown(tmp_fd, owner_ids[0], owner_ids[1])
+
+    def _cleanup_on_signal(signum: int, _frame: Any) -> None:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        sys.exit(128 + signum)
+
+    prev_int = signal.signal(signal.SIGINT, _cleanup_on_signal)
+    prev_term = signal.signal(signal.SIGTERM, _cleanup_on_signal)
+
+    rc = 0
+    try:
+        with os.fdopen(tmp_fd, "wb") as out:
+            header_lines = [
+                f"# timestamp: {iso}",
+                f"# user: {user}",
+                f"# cwd: {cwd}",
+            ]
+            if conv_id:
+                header_lines.append(f"# conv: {conv_id}")
+
+            if mode == "exec" and exec_cmd is not None:
+                cmd_str = " ".join(shlex.quote(arg) for arg in exec_cmd)
+                header_lines.append(f"# label: {label}")
+                header_lines.append(f"# cmd: {cmd_str}")
+                header_lines.append("---")
+                out.write(("\n".join(header_lines) + "\n").encode("utf-8"))
+                out.flush()
+
+                tty_fh = None
+                try:
+                    tty_fh = open("/dev/tty", "wb", buffering=0)
+                except OSError:
+                    tty_fh = None
+
+                try:
+                    try:
+                        proc = subprocess.Popen(
+                            exec_cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                        )
+                    except FileNotFoundError:
+                        print(f"to-agent: command not found: {exec_cmd[0]}", file=sys.stderr)
+                        tmp_path.unlink(missing_ok=True)
+                        return 127
+                    except PermissionError:
+                        print(f"to-agent: permission denied: {exec_cmd[0]}", file=sys.stderr)
+                        tmp_path.unlink(missing_ok=True)
+                        return 126
+                    started_meta = dict(lock_meta)
+                    started_meta["pid"] = proc.pid
+                    started_meta["first_input_at"] = dt.datetime.now().astimezone().isoformat(
+                        timespec="seconds"
+                    )
+                    write_started_marker(inbox, conv_id, started_meta, owner_ids)
+                    if not ns.quiet:
+                        print(
+                            f"[to-agent] Running '{label}' (pid {proc.pid})...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                    assert proc.stdout is not None
+                    pfd = proc.stdout.fileno()
+                    while True:
+                        try:
+                            chunk = os.read(pfd, 65536)
+                        except OSError as exc:
+                            if exc.errno == errno.EINTR:
+                                continue
+                            raise
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        out.flush()
+                        if tty_fh is not None:
+                            try:
+                                tty_fh.write(chunk)
+                            except OSError:
+                                tty_fh = None
+                    rc = proc.wait()
+                finally:
+                    if tty_fh is not None:
+                        try:
+                            tty_fh.close()
+                        except OSError:
+                            pass
+
+                out.write(f"---\n# exit_code: {rc}\n".encode("utf-8"))
+                out.flush()
+            else:
+                header_lines.append(f"# label: {label}")
+                header_lines.append("---")
+                out.write(("\n".join(header_lines) + "\n").encode("utf-8"))
+                out.flush()
+
+                stdin_fd = sys.stdin.fileno()
+                started_notified = False
+                while True:
+                    try:
+                        chunk = os.read(stdin_fd, 65536)
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        raise
+                    if not chunk:
+                        break
+                    if not started_notified:
+                        started_meta = dict(lock_meta)
+                        started_meta["first_input_at"] = (
+                            dt.datetime.now().astimezone().isoformat(timespec="seconds")
+                        )
+                        write_started_marker(inbox, conv_id, started_meta, owner_ids)
+                        if not ns.quiet:
+                            print(
+                                f"[to-agent] Receiving input for '{label}' (pid {os.getpid()})...",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        started_notified = True
+                    out.write(chunk)
+                    out.flush()
+
+        dest = inbox / f"{ts}_{label}.txt"
+        os.replace(tmp_path, dest)
+        atomic_copy(dest, inbox / "latest.txt", owner_ids)
+        if conv_id:
+            atomic_copy(dest, inbox / f"conv-{conv_id}.txt", owner_ids)
+
+        prune_old_files(inbox, "20*.txt", MAX_FILES)
+        prune_old_files(inbox, "conv-*.txt", MAX_FILES)
+        prune_old_files(inbox, "conv-*.started", MAX_FILES)
+
+        if not ns.quiet:
+            if conv_id:
+                print(
+                    f"Pushed to {dest} (also {inbox / f'conv-{conv_id}.txt'} and {inbox / 'latest.txt'})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"Pushed to {dest} (also {inbox / 'latest.txt'})",
+                    file=sys.stderr,
+                )
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
