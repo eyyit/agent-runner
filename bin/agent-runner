@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """agent-runner: phone-friendly ncurses job queue & live output TUI.
 
 Watches <run-dir>/queue/*.json for SHA-256-pinned scripts queued by `agent-queue`,
@@ -21,8 +21,10 @@ import pwd
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,6 +33,8 @@ from typing import Any
 VERSION = "1.2.0"
 DEFAULT_CONFIG_PATH = Path("/etc/agent-runner.json")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+CONV_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _load_config() -> dict[str, Any]:
@@ -61,9 +65,23 @@ def _default_run_dir(cfg: dict[str, Any], owner: str) -> Path:
         return Path.home() / ".agent-run"
 
 
+def _allowed_run_as(cfg: dict[str, Any]) -> set[str]:
+    allowed = {"root"}
+    op_user = os.environ.get("AGENT_OPERATOR_USER") or str(cfg.get("operator_user") or "")
+    if op_user and USER_RE.fullmatch(op_user):
+        allowed.add(op_user)
+    extra = cfg.get("allowed_run_as")
+    if isinstance(extra, list):
+        for u in extra:
+            if isinstance(u, str) and USER_RE.fullmatch(u):
+                allowed.add(u)
+    return allowed
+
+
 _CFG = _load_config()
 DEFAULT_OWNER = _default_owner(_CFG)
 DEFAULT_RUN_DIR = _default_run_dir(_CFG, DEFAULT_OWNER)
+DEFAULT_ALLOWED_RUN_AS = _allowed_run_as(_CFG)
 DEFAULT_TO_AGENT = Path(os.environ.get("AGENT_TO_BIN") or str(_CFG.get("to_agent_bin") or "/usr/local/bin/to-agent"))
 MAX_OUTPUT_LINES = 20000
 
@@ -85,46 +103,69 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def load_and_verify_script(
+    script_path: Path,
+    expected_sha256: str,
+    run_dir: Path,
+    expected_owner: str | None = DEFAULT_OWNER,
+) -> tuple[bool, str, bytes]:
+    """Open script once with O_NOFOLLOW, verify metadata + SHA-256 on fd, return verified bytes."""
+    run_dir_real = run_dir.resolve()
+    if script_path.is_symlink():
+        return False, f"Refused symlink: {script_path}", b""
+    try:
+        script_real = script_path.resolve(strict=True)
+    except OSError as exc:
+        return False, f"Script missing or unreadable: {exc}", b""
+    try:
+        script_real.relative_to(run_dir_real)
+    except ValueError:
+        return False, f"Script outside {run_dir_real}: {script_real}", b""
+
+    try:
+        fd = os.open(str(script_path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        return False, f"Refused or unreadable script ({exc})", b""
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"Not a regular file: {script_path}", b""
+        if st.st_mode & 0o022:
+            return False, f"Refused group/world-writable script (mode {oct(st.st_mode & 0o777)})", b""
+        if expected_owner:
+            try:
+                exp_uid = pwd.getpwnam(expected_owner).pw_uid
+                if st.st_uid != exp_uid:
+                    return False, f"Owner mismatch: uid={st.st_uid}, expected {expected_owner} ({exp_uid})", b""
+            except KeyError:
+                return False, f"Expected owner user not found: {expected_owner}", b""
+
+        chunks: list[bytes] = []
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            chunks.append(chunk)
+        actual_sha = h.hexdigest()
+        if not expected_sha256 or actual_sha != expected_sha256:
+            return False, f"SHA-256 mismatch! expected={expected_sha256[:12]}.. actual={actual_sha[:12]}..", b""
+        return True, "OK", b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def verify_script_security(
     script_path: Path,
     expected_sha256: str,
     run_dir: Path,
     expected_owner: str | None = DEFAULT_OWNER,
 ) -> tuple[bool, str]:
-    """Verify script path, ownership, permissions, and SHA-256 before running."""
-    run_dir_real = run_dir.resolve()
-    if script_path.is_symlink():
-        return False, f"Refused symlink: {script_path}"
-    if not script_path.exists():
-        return False, f"Script missing: {script_path}"
-    try:
-        script_real = script_path.resolve(strict=True)
-    except OSError as exc:
-        return False, f"Cannot resolve script: {exc}"
-    if not script_real.is_file():
-        return False, f"Not a regular file: {script_real}"
-    try:
-        script_real.relative_to(run_dir_real)
-    except ValueError:
-        return False, f"Script outside {run_dir_real}: {script_real}"
-
-    st = script_real.stat()
-    if st.st_mode & 0o002:
-        return False, f"Refused world-writable script (mode {oct(st.st_mode & 0o777)})"
-
-    if expected_owner:
-        try:
-            exp_uid = pwd.getpwnam(expected_owner).pw_uid
-            if st.st_uid != exp_uid:
-                return False, f"Owner mismatch: uid={st.st_uid}, expected {expected_owner} ({exp_uid})"
-        except KeyError:
-            return False, f"Expected owner user not found: {expected_owner}"
-
-    actual_sha = sha256_file(script_real)
-    if not expected_sha256 or actual_sha != expected_sha256:
-        return False, f"SHA-256 mismatch! expected={expected_sha256[:12]}.. actual={actual_sha[:12]}.."
-
-    return True, "OK"
+    """Verify script path, ownership, permissions, and SHA-256 on an open fd."""
+    ok, msg, _ = load_and_verify_script(script_path, expected_sha256, run_dir, expected_owner=expected_owner)
+    return ok, msg
 
 
 @dataclasses.dataclass
@@ -149,6 +190,7 @@ class Job:
     )
     proc: subprocess.Popen[bytes] | None = None
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    _cached_preview: list[str] | None = dataclasses.field(default=None, repr=False)
 
     def elapsed_str(self) -> str:
         if self.started_at is None:
@@ -167,16 +209,55 @@ class Job:
             return list(self.output)
 
     def read_script_preview(self) -> list[str]:
+        if self._cached_preview is not None:
+            return self._cached_preview
         header = [
             f"# Script: {self.script}",
             f"# Conv:   {self.conv_id}  |  run_as: {self.run_as}  |  sha256: {self.sha256[:16]}..",
             "",
         ]
         try:
-            text = self.script.read_text(encoding="utf-8", errors="replace")
-            return header + text.splitlines()
+            fd = os.open(str(self.script), os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                chunks: list[bytes] = []
+                h = hashlib.sha256()
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    chunks.append(chunk)
+            finally:
+                os.close(fd)
+            actual = h.hexdigest()
+            if not self.sha256 or actual != self.sha256:
+                self._cached_preview = header + [
+                    f"SECURITY WARNING: SHA-256 mismatch (expected {self.sha256[:12]}.., got {actual[:12]}..).",
+                    "Script was modified after queueing and will be refused on Enter.",
+                ]
+            else:
+                text = b"".join(chunks).decode("utf-8", errors="replace")
+                self._cached_preview = header + text.splitlines()
         except OSError as exc:
-            return header + [f"<unable to read script: {exc}>"]
+            self._cached_preview = header + [f"<unable to read script: {exc}>"]
+        return self._cached_preview
+
+
+def _ensure_owned_dir(path: Path, mode: int, owner: str | None) -> None:
+    if path.is_symlink():
+        return
+    path.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0 and owner:
+        try:
+            pw = pwd.getpwnam(owner)
+            dfd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(dfd, mode)
+                os.fchown(dfd, pw.pw_uid, pw.pw_gid)
+            finally:
+                os.close(dfd)
+        except (KeyError, OSError):
+            pass
 
 
 class JobManager:
@@ -185,17 +266,19 @@ class JobManager:
         run_dir: Path = DEFAULT_RUN_DIR,
         to_agent_bin: Path | None = DEFAULT_TO_AGENT,
         expected_owner: str | None = DEFAULT_OWNER,
+        allowed_run_as: set[str] | None = None,
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.queue_dir = self.run_dir / "queue"
         self.archive_dir = self.queue_dir / "archive"
         self.to_agent_bin = to_agent_bin
         self.expected_owner = expected_owner
+        self.allowed_run_as = allowed_run_as if allowed_run_as is not None else set(DEFAULT_ALLOWED_RUN_AS)
         self.jobs: list[Job] = []
         self._seen_ids: set[str] = set()
         self._lock = threading.Lock()
-        self.queue_dir.mkdir(parents=True, exist_ok=True)
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_owned_dir(self.queue_dir, 0o750, self.expected_owner)
+        _ensure_owned_dir(self.archive_dir, 0o750, self.expected_owner)
 
     def poll_queue(self) -> int:
         """Scan queue_dir for new *.json job manifests. Returns number of new jobs."""
@@ -213,13 +296,13 @@ class JobManager:
                     continue
                 job = Job(
                     job_id=job_id,
-                    conv_id=str(data.get("conv_id", "")),
-                    label=str(data.get("label", path.stem)),
+                    conv_id=strip_ansi(str(data.get("conv_id", ""))).strip(),
+                    label=strip_ansi(str(data.get("label", path.stem))).strip()[:80],
                     script=Path(str(data.get("script", ""))),
-                    sha256=str(data.get("sha256", "")),
-                    run_as=str(data.get("run_as", "root")),
-                    summary=str(data.get("summary", "")),
-                    queued_at=str(data.get("queued_at", "")),
+                    sha256=strip_ansi(str(data.get("sha256", ""))).strip(),
+                    run_as=strip_ansi(str(data.get("run_as", "root"))).strip(),
+                    summary=strip_ansi(str(data.get("summary", ""))).strip()[:200],
+                    queued_at=strip_ansi(str(data.get("queued_at", ""))).strip(),
                     manifest_path=path,
                 )
                 self._seen_ids.add(job_id)
@@ -240,7 +323,31 @@ class JobManager:
         with job.lock:
             if job.status != STATUS_WAIT:
                 return False, f"Job is {job.status}, not WAIT"
-            ok, msg = verify_script_security(
+            if not job.label or not LABEL_RE.fullmatch(job.label) or ".." in job.label or job.label.startswith("."):
+                msg = f"Invalid job label: {job.label!r}"
+                job.status = STATUS_FAIL
+                job.rc = 126
+                job.error_note = msg
+                job.output.append(f"SECURITY CHECK FAILED: {msg}")
+                self._archive_manifest(job)
+                return False, msg
+            if job.conv_id and (not CONV_RE.fullmatch(job.conv_id) or ".." in job.conv_id or job.conv_id.startswith(".")):
+                msg = f"Invalid conv_id: {job.conv_id!r}"
+                job.status = STATUS_FAIL
+                job.rc = 126
+                job.error_note = msg
+                job.output.append(f"SECURITY CHECK FAILED: {msg}")
+                self._archive_manifest(job)
+                return False, msg
+            if not USER_RE.fullmatch(job.run_as) or job.run_as not in self.allowed_run_as:
+                msg = f"Disallowed run_as user: {job.run_as!r} (allowed: {', '.join(sorted(self.allowed_run_as))})"
+                job.status = STATUS_FAIL
+                job.rc = 126
+                job.error_note = msg
+                job.output.append(f"SECURITY CHECK FAILED: {msg}")
+                self._archive_manifest(job)
+                return False, msg
+            ok, msg, script_bytes = load_and_verify_script(
                 job.script, job.sha256, self.run_dir, expected_owner=self.expected_owner
             )
             if not ok:
@@ -255,16 +362,16 @@ class JobManager:
             job.output.clear()
             job.output.append(f"=== Starting {job.label} (as {job.run_as}) ===")
 
-        t = threading.Thread(target=self._run_worker, args=(job,), daemon=True)
+        t = threading.Thread(target=self._run_worker, args=(job, script_bytes), daemon=True)
         t.start()
         return True, "Started"
 
-    def _build_cmd(self, job: Job) -> list[str]:
+    def _build_cmd(self, job: Job, exec_path: Path) -> list[str]:
         if job.run_as and job.run_as != "root" and USER_RE.fullmatch(job.run_as) and os.geteuid() == 0:
-            return ["runuser", "-u", job.run_as, "--", "bash", str(job.script)]
-        return ["bash", str(job.script)]
+            return ["runuser", "-u", job.run_as, "--", "bash", str(exec_path)]
+        return ["bash", str(exec_path)]
 
-    def _run_worker(self, job: Job) -> None:
+    def _run_worker(self, job: Job, script_bytes: bytes) -> None:
         to_agent_proc: subprocess.Popen[bytes] | None = None
         if self.to_agent_bin and self.to_agent_bin.exists() and job.conv_id:
             try:
@@ -278,9 +385,25 @@ class JobManager:
                 job.append_output(f"[agent-runner] warning: failed to launch to-agent: {exc}")
 
         rc = 1
+        tmp_dir_obj = tempfile.TemporaryDirectory(prefix="agent-runner-exec-")
         try:
+            tmp_dir = Path(tmp_dir_obj.name)
+            os.chmod(tmp_dir, 0o700)
+            exec_path = tmp_dir / "run.sh"
+            fd = os.open(str(exec_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o500)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(script_bytes)
+                    fh.flush()
+            except BaseException:
+                raise
+            if job.run_as and job.run_as != "root" and os.geteuid() == 0:
+                pw = pwd.getpwnam(job.run_as)
+                os.chown(tmp_dir, pw.pw_uid, pw.pw_gid)
+                os.chown(exec_path, pw.pw_uid, pw.pw_gid)
+
             proc = subprocess.Popen(
-                self._build_cmd(job),
+                self._build_cmd(job, exec_path),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -304,10 +427,17 @@ class JobManager:
             job.append_output(f"[agent-runner] execution error: {exc}")
             rc = 1
         finally:
+            try:
+                tmp_dir_obj.cleanup()
+            except OSError:
+                pass
             if to_agent_proc:
                 try:
                     if to_agent_proc.stdin:
-                        to_agent_proc.stdin.close()
+                        try:
+                            to_agent_proc.stdin.close()
+                        except BrokenPipeError:
+                            pass
                     _, ta_err = to_agent_proc.communicate(timeout=15)
                     job.to_agent_rc = to_agent_proc.returncode
                     if to_agent_proc.returncode != 0 and ta_err:

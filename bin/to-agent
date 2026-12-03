@@ -20,6 +20,7 @@ import pwd
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,10 +80,16 @@ def resolve_owner(owner: str) -> tuple[int, int] | None:
 
 
 def ensure_dir(path: Path, mode: int, owner_ids: tuple[int, int] | None) -> None:
+    if path.is_symlink():
+        raise OSError(errno.ELOOP, f"Refusing symlink directory: {path}")
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, mode)
-    if owner_ids is not None:
-        os.chown(path, owner_ids[0], owner_ids[1])
+    dfd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(dfd, mode)
+        if owner_ids is not None:
+            os.fchown(dfd, owner_ids[0], owner_ids[1])
+    finally:
+        os.close(dfd)
 
 
 def sanitize_label(raw: str, default: str) -> str:
@@ -187,8 +194,11 @@ def acquire_label_lock(
     lock_dir = inbox / ".locks"
     ensure_dir(lock_dir, 0o700, owner_ids)
     lock_path = lock_dir / f"{label}.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Lock path is not a regular file: {lock_path}")
         os.fchmod(fd, 0o600)
         if owner_ids is not None:
             os.fchown(fd, owner_ids[0], owner_ids[1])
@@ -252,14 +262,14 @@ def acquire_label_lock(
 
 def show_lock_status(inbox: Path) -> int:
     lock_dir = inbox / ".locks"
-    if not lock_dir.is_dir():
+    if lock_dir.is_symlink() or not lock_dir.is_dir():
         print("No active to-agent locks.")
         return 0
 
     active: list[tuple[str, dict[str, Any]]] = []
     for path in sorted(lock_dir.glob("*.lock")):
         try:
-            fd = os.open(str(path), os.O_RDWR)
+            fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW)
         except OSError:
             continue
         try:

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Wait for an agent inbox file (per-conversation or latest.txt) to start or finish.
 
 Examples:
@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     deadline = time.monotonic() + timeout
     self_cmd = os.path.basename(sys.argv[0]) or "watch-agent-inbox"
 
-    while time.monotonic() < deadline:
+    while True:
         if ns.label:
             if ns.after_mtime is None or mtime_ns(target) > before_txt:
                 matched = read_if_label_matches(target, ns.label)
@@ -168,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         elif mtime_ns(target) > before_txt:
             print(target.read_text(errors="replace"), end="")
             return 0
-        if ns.wait_start and mtime_ns(started_target) > before_started:
+        started_mt = mtime_ns(started_target)
+        if ns.wait_start and (started_mt > before_started or (started_mt > 0 and started_mt > before_txt)):
             started_body = started_target.read_text(errors="replace").rstrip("\n")
             next_cmd = f"{self_cmd} --after-mtime {before_txt}"
             if conv_id:
@@ -178,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"# before_txt_mtime_ns: {before_txt}")
             print(f"# next_watch_cmd: {next_cmd}")
             return 0
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.25)
 
     print(f"Timed out waiting for {target}", file=sys.stderr)

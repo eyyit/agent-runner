@@ -22,9 +22,17 @@ import sys
 import syslog
 from pathlib import Path
 
-COMPOSE_FILE = Path(os.environ.get("AGENT_COMPOSE_FILE", "/opt/stacks/docker-compose.yml"))
+COMPOSE_FILE = Path("/opt/stacks/docker-compose.yml")
 DOCKER_BIN = "/usr/bin/docker"
 SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def validate_compose_file(path: Path = COMPOSE_FILE) -> Path:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"compose file missing or symlink: {path}")
+    if os.lstat(path).st_uid != 0:
+        raise ValueError(f"compose file must be owned by root: {path}")
+    return path
 
 
 def audit(status: str, detail: str) -> None:
@@ -59,12 +67,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         service = validate_service(ns.service)
+        compose_file = validate_compose_file()
     except ValueError as exc:
         audit("DENY", f"service={ns.service!r} err={exc}")
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    base = [DOCKER_BIN, "compose", "-f", str(COMPOSE_FILE)]
+    base = [DOCKER_BIN, "compose", "-f", str(compose_file)]
     if ns.restart_only:
         cmd = [*base, "restart", service]
     else:
