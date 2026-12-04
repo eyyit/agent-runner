@@ -66,6 +66,26 @@ def mtime_ns(path: Path) -> int:
         return 0
 
 
+def _started_pid_alive(path: Path) -> bool:
+    """Return True if .started contains a '# pid: <N>' whose process is still alive."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines()[:20]:
+        if line.startswith("# pid: "):
+            try:
+                pid = int(line.split(": ", 1)[1].strip())
+                os.kill(pid, 0)
+                return True
+            except (ValueError, ProcessLookupError):
+                return False
+            except PermissionError:
+                return True
+    # No pid header (e.g. minimal test fixture): treat as active
+    return True
+
+
 def read_if_label_matches(path: Path, expected_label: str) -> str | None:
     """Return full file text if its leading # header has '# label: <expected_label>'."""
     try:
@@ -169,7 +189,8 @@ def main(argv: list[str] | None = None) -> int:
             print(target.read_text(errors="replace"), end="")
             return 0
         started_mt = mtime_ns(started_target)
-        if ns.wait_start and (started_mt > before_started or (started_mt > 0 and started_mt > before_txt)):
+        already_started = started_mt > 0 and started_mt > before_txt and _started_pid_alive(started_target)
+        if ns.wait_start and (started_mt > before_started or already_started):
             started_body = started_target.read_text(errors="replace").rstrip("\n")
             next_cmd = f"{self_cmd} --after-mtime {before_txt}"
             if conv_id:

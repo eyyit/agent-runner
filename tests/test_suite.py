@@ -210,7 +210,7 @@ def test_agent_runner_security_preview_ansi_and_e2e_exit75(tmp_path: Path, monke
     )
     assert mgr.poll_queue() == 2
     t_job = next(j for j in mgr.snapshot_jobs() if j.label == "tamper-r1")
-    prev = "\n".join(t_job.read_script_preview())
+    prev = "\n".join(t_job.read_script_preview(run_dir, expected_owner=getpass.getuser()))
     assert "SECURITY WARNING: SHA-256 mismatch" in prev
     assert "EVIL" not in prev
 
@@ -312,3 +312,74 @@ def test_watch_agent_inbox_label_timeout0_and_wait_start(tmp_path: Path):
         assert "RESULT_2" in res2.stdout
     finally:
         t.join(timeout=5)
+
+
+def test_pass2_preview_spoofing_fifo_size_cap_and_stale_started(tmp_path: Path):
+    q_mod = load_bin("agent-queue")
+    r_mod = load_bin("agent-runner")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    user = getpass.getuser()
+
+    # 1. Preview spoofing with \r, \x1b, and Unicode bidi override is visibly escaped + flagged
+    spoof = run_dir / "spoof-r1.sh"
+    spoof.write_text("#!/usr/bin/env bash\nrm -rf / # \recho safe\x1b[2K\u202e\n", encoding="utf-8")
+    spoof.chmod(0o750)
+    q_mod.enqueue_job(spoof, "c2", "spoof-r1", "Spoof test", "root", run_dir, {"root"})
+
+    # 2. FIFO in run_dir must NOT hang preview or verification
+    fifo = run_dir / "hang.sh"
+    os.mkfifo(fifo)
+    mgr = r_mod.JobManager(
+        run_dir=run_dir,
+        to_agent_bin=BIN / "to-agent",
+        expected_owner=user,
+        allowed_run_as={"root"},
+    )
+    mgr.poll_queue()
+    s_job = next(j for j in mgr.snapshot_jobs() if j.label == "spoof-r1")
+    preview = "\n".join(s_job.read_script_preview(run_dir, expected_owner=user))
+    assert "SECURITY WARNING: Script contains hidden control/escape/bidi characters" in preview
+    assert "\\r" in preview
+    assert "\\x1b" in preview
+    assert "\\u202e" in preview
+    assert "\x1b" not in preview
+    assert "\r" not in preview
+
+    ok_fifo, msg_fifo, _ = r_mod.load_and_verify_script(fifo, "0" * 64, run_dir, expected_owner=user)
+    assert not ok_fifo
+    assert "Not a regular file" in msg_fifo
+
+    # 3. Oversized script rejected by MAX_SCRIPT_BYTES
+    big = run_dir / "big.sh"
+    big.write_bytes(b"a" * (r_mod.MAX_SCRIPT_BYTES + 1))
+    big.chmod(0o750)
+    ok_big, msg_big, _ = r_mod.load_and_verify_script(big, "0" * 64, run_dir, expected_owner=user)
+    assert not ok_big
+    assert "exceeds max size" in msg_big
+
+    # 4. to-agent symlink error returns clean stderr (no Python Traceback)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    sym_inbox = tmp_path / "sym-inbox"
+    sym_inbox.symlink_to(inbox)
+    res_sym = subprocess.run(
+        [sys.executable, str(BIN / "to-agent"), "-c", "c2", "lbl", "--", "echo", "x"],
+        env={**os.environ, "AGENT_INBOX_DIR": str(sym_inbox), "AGENT_USER": user},
+        capture_output=True,
+        text=True,
+    )
+    assert res_sym.returncode == 1
+    assert "Traceback" not in res_sym.stderr
+    assert "to-agent:" in res_sym.stderr
+
+    # 5. watch-agent-inbox --wait-start ignores stale .started from dead PID
+    stale_inbox = tmp_path / "stale-inbox"
+    stale_inbox.mkdir()
+    (stale_inbox / "conv-c3.started").write_text("# status: started\n# pid: 99999999\n", encoding="utf-8")
+    res_stale = subprocess.run(
+        [sys.executable, str(BIN / "watch-agent-inbox"), "--inbox", str(stale_inbox), "--wait-start", "c3", "0"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_stale.returncode == 124
